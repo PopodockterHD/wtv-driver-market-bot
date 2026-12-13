@@ -22,7 +22,7 @@ DATA_FILE = (Path(VOLUME_MOUNT) / "driver_market.json") if VOLUME_MOUNT else Pat
 BACKUP_FILE = DATA_FILE.with_name("driver_market.backup.json")
 data_lock = asyncio.Lock()
 
-BOT_VERSION = "V3.5"
+BOT_VERSION = "V3.5.1"
 TRANSFER_ADMIN_ROLE_ID = int(os.getenv("TRANSFER_ADMIN_ROLE_ID") or "0")
 CLEAR_GLOBAL_COMMANDS = os.getenv("CLEAR_GLOBAL_COMMANDS", "0") == "1"
 # WTV-Serverfarben aus dem aktuellen Logo: Rot / Grün / Weiß.
@@ -1276,7 +1276,7 @@ async def version(interaction: discord.Interaction) -> None:
     embed.add_field(name="Version", value="Vereinte Hauptversion", inline=True)
     embed.add_field(name="Speicher", value="✅ Railway Volume" if persistent else "⚠️ Lokaler Speicher", inline=True)
     embed.add_field(name="Commands", value=str(len(bot.tree.get_commands())), inline=True)
-    embed.set_footer(text="WTV Driver Market • V3.5")
+    embed.set_footer(text=f"WTV Driver Market • {BOT_VERSION}")
     await interaction.response.send_message(embed=embed)
 
 
@@ -1349,7 +1349,7 @@ async def saison(interaction: discord.Interaction, nummer: app_commands.Range[in
     description="Fügt einen Fahrer direkt hinzu – ohne Popup-Fenster.",
 )
 @app_commands.describe(
-    fahrer="Servermitglied suchen",
+    fahrer="Discord-Mitglied auswählen",
     marktwert="Marktwert in Mio., z. B. 25 oder 12,5",
     vertrag="Vertragslaufzeit in Saisons, 0 = Kein Vertrag",
     ausstiegsklausel="Ablöse-/Ausstiegsklausel in Mio., z. B. 50; '-' = keine",
@@ -1358,12 +1358,11 @@ async def saison(interaction: discord.Interaction, nummer: app_commands.Range[in
     fahrer_ausstieg="Optional: Bedingung, unter der der Fahrer aussteigen darf",
     team_kuendigung="Optional: Bedingung, unter der das Team kündigen darf",
 )
-@app_commands.autocomplete(fahrer=guild_member_autocomplete)
 @transfer_staff_only()
 @app_commands.guild_only()
 async def adddriver(
     interaction: discord.Interaction,
-    fahrer: str,
+    fahrer: discord.Member,
     marktwert: str,
     vertrag: app_commands.Range[int, 0, 99],
     ausstiegsklausel: str,
@@ -1372,13 +1371,13 @@ async def adddriver(
     fahrer_ausstieg: str | None = None,
     team_kuendigung: str | None = None,
 ) -> None:
-    member = await resolve_member(interaction, fahrer)
+    member = fahrer
 
-    if member is None or member.bot:
-        await interaction.response.send_message(
-            "❌ Mitglied nicht gefunden. Prüfe auch, ob **Server Members Intent** aktiviert ist.",
-            ephemeral=True,
-        )
+    if not isinstance(member, discord.Member) or member.guild.id != interaction.guild_id:
+        await interaction.response.send_message("❌ Bitte ein Mitglied dieses Discord-Servers auswählen.", ephemeral=True)
+        return
+    if member.bot:
+        await interaction.response.send_message("❌ Bot-Konten können nicht als Fahrer eingetragen oder transferiert werden.", ephemeral=True)
         return
 
     try:
@@ -1598,7 +1597,7 @@ async def editdriver(
     description="Transferiert einen Fahrer direkt – optionale Änderungen ohne Popup.",
 )
 @app_commands.describe(
-    fahrer="Eingetragenen Fahrer suchen",
+    fahrer="Discord-Mitglied auswählen (muss im Markt eingetragen sein)",
     neues_team="Neues Team oder Free Agent",
     marktwert="Optional: neuer Marktwert, z. B. 25",
     vertrag="Optional: neue Laufzeit in Saisons, 0 = Kein Vertrag",
@@ -1608,13 +1607,12 @@ async def editdriver(
     fahrer_ausstieg="Optional: neue Fahrer-Ausstiegsklausel",
     team_kuendigung="Optional: neue Team-Kündigungsklausel",
 )
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
 @app_commands.choices(neues_team=TRANSFER_TEAM_CHOICES)
 @transfer_staff_only()
 @app_commands.guild_only()
 async def transferdriver(
     interaction: discord.Interaction,
-    fahrer: str,
+    fahrer: discord.Member,
     neues_team: app_commands.Choice[str],
     marktwert: str | None = None,
     vertrag: app_commands.Range[int, 0, 99] | None = None,
@@ -1624,12 +1622,12 @@ async def transferdriver(
     fahrer_ausstieg: str | None = None,
     team_kuendigung: str | None = None,
 ) -> None:
-    member = await resolve_member(interaction, fahrer)
-    if member is None:
-        await interaction.response.send_message(
-            "❌ Der Fahrer ist aktuell nicht als Servermitglied erreichbar.",
-            ephemeral=True,
-        )
+    member = fahrer
+    if not isinstance(member, discord.Member) or member.guild.id != interaction.guild_id:
+        await interaction.response.send_message("❌ Bitte ein Mitglied dieses Discord-Servers auswählen.", ephemeral=True)
+        return
+    if member.bot:
+        await interaction.response.send_message("❌ Bot-Konten können nicht als Fahrer eingetragen oder transferiert werden.", ephemeral=True)
         return
 
     data = load_data()
@@ -2119,6 +2117,12 @@ async def on_app_command_error(
         message = "❌ Dafür brauchst du die Discord-Berechtigung **Administrator**."
     elif isinstance(error, app_commands.CommandOnCooldown):
         message = "⏳ Bitte warte kurz und versuche es erneut."
+    elif isinstance(error, app_commands.CommandSignatureMismatch):
+        print(f"Command-Schema-Konflikt {BOT_VERSION}: {error!r}", flush=True)
+        message = "❌ Discord hat noch eine ältere Command-Version. Bitte Discord neu öffnen und sicherstellen, dass nur eine Bot-Instanz läuft."
+    elif isinstance(error, app_commands.TransformerError):
+        print(f"Command-Auswahlfehler {BOT_VERSION}: {error!r}", flush=True)
+        message = "❌ Discord konnte die Auswahl nicht auflösen. Bitte den Command neu öffnen und ein Servermitglied auswählen."
     elif isinstance(error, app_commands.CommandNotFound):
         print(f"Command-Fehler: {error!r}", flush=True)
         message = "❌ Dieser Command gehört nicht zur laufenden Bot-Version. Bitte Commands neu synchronisieren."
@@ -2141,6 +2145,7 @@ async def on_ready() -> None:
     storage = "persistent" if storage_is_persistent() else "lokal / NICHT persistent"
     print(f"WTV Driver Market {BOT_VERSION} online als {bot.user}.")
     print(f"Speicher: {DATA_FILE} ({storage})")
+    print(f"Guild: {GUILD_ID}; Members Intent: {bot.intents.members}; Guilds aktiv: {len(bot.guilds)}", flush=True)
 
 
 if __name__ == "__main__":
