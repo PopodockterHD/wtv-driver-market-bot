@@ -22,7 +22,7 @@ DATA_FILE = (Path(VOLUME_MOUNT) / "driver_market.json") if VOLUME_MOUNT else Pat
 BACKUP_FILE = DATA_FILE.with_name("driver_market.backup.json")
 data_lock = asyncio.Lock()
 
-BOT_VERSION = "V3.5.1"
+BOT_VERSION = "V3.5.2"
 TRANSFER_ADMIN_ROLE_ID = int(os.getenv("TRANSFER_ADMIN_ROLE_ID") or "0")
 CLEAR_GLOBAL_COMMANDS = os.getenv("CLEAR_GLOBAL_COMMANDS", "0") == "1"
 # WTV-Serverfarben aus dem aktuellen Logo: Rot / Grün / Weiß.
@@ -332,6 +332,29 @@ def parse_user_id(value: str) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+async def selected_driver_id(interaction: discord.Interaction, fahrer: discord.Member | None, fahrer_id: str | None) -> int | None:
+    """Natives Discord-Mitglied oder explizite ID für ausgeschiedene Fahrer."""
+    if fahrer is not None and fahrer_id is not None:
+        await interaction.response.send_message("❌ Bitte entweder Fahrer auswählen oder Fahrer-ID eingeben, nicht beides.", ephemeral=True)
+        return None
+    if fahrer is not None:
+        if not isinstance(fahrer, discord.Member) or fahrer.guild.id != interaction.guild_id or fahrer.bot:
+            await interaction.response.send_message("❌ Bitte ein menschliches Mitglied dieses Servers auswählen.", ephemeral=True)
+            return None
+        return fahrer.id
+    if fahrer_id is not None:
+        value = fahrer_id.strip()
+        match = re.fullmatch(r"(?:<@!?(\d{1,20})>|(\d{1,20}))", value)
+        if match:
+            uid = int(match.group(1) or match.group(2))
+            if 0 < uid < 2**64:
+                return uid
+        await interaction.response.send_message("❌ Ungültige Discord-Benutzer-ID.", ephemeral=True)
+        return None
+    await interaction.response.send_message("❌ Bitte einen Fahrer auswählen oder alternativ die Fahrer-ID eingeben.", ephemeral=True)
+    return None
 
 
 async def resolve_member(interaction: discord.Interaction, value: str) -> discord.Member | None:
@@ -1165,13 +1188,11 @@ class RemoveDriverView(discord.ui.View):
 # =========================================================
 
 @bot.tree.command(name="driverinfo", description="Zeigt alle Vertragsinformationen eines Fahrers an.")
-@app_commands.describe(fahrer="Fahrer suchen")
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID")
 @app_commands.guild_only()
-async def driverinfo(interaction: discord.Interaction, fahrer: str) -> None:
-    user_id = parse_user_id(fahrer)
+async def driverinfo(interaction: discord.Interaction, fahrer: discord.Member | None = None, fahrer_id: str | None = None) -> None:
+    user_id = await selected_driver_id(interaction, fahrer, fahrer_id)
     if user_id is None:
-        await interaction.response.send_message("❌ Ungültiger Fahrer.", ephemeral=True)
         return
 
     data = load_data()
@@ -1185,7 +1206,7 @@ async def driverinfo(interaction: discord.Interaction, fahrer: str) -> None:
         )
         return
 
-    member = await resolve_member(interaction, fahrer)
+    member = fahrer
     mention = member.mention if member else f"<@{user_id}>"
     name = member.display_name if member else driver.get("name", str(user_id))
 
@@ -1487,7 +1508,7 @@ async def adddriver(
     description="Bearbeitet Fahrerdaten direkt in einem Command – ohne Popup-Fenster.",
 )
 @app_commands.describe(
-    fahrer="Eingetragenen Fahrer suchen",
+    fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID",
     marktwert="Optional: z. B. 25 oder 12,5",
     vertrag="Optional: Laufzeit in Saisons, 0 = Kein Vertrag",
     gehalt="Optional: z. B. 8 oder 7,5 Mio. pro Saison",
@@ -1496,12 +1517,11 @@ async def adddriver(
     fahrer_ausstieg="Optional: Bedingung für vorzeitigen Ausstieg des Fahrers",
     team_kuendigung="Optional: Bedingung für vorzeitige Kündigung durch das Team",
 )
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
 @transfer_staff_only()
 @app_commands.guild_only()
 async def editdriver(
     interaction: discord.Interaction,
-    fahrer: str,
+    fahrer: discord.Member | None = None,
     marktwert: str | None = None,
     vertrag: app_commands.Range[int, 0, 99] | None = None,
     gehalt: str | None = None,
@@ -1509,10 +1529,10 @@ async def editdriver(
     boni: str | None = None,
     fahrer_ausstieg: str | None = None,
     team_kuendigung: str | None = None,
+    fahrer_id: str | None = None,
 ) -> None:
-    user_id = parse_user_id(fahrer)
+    user_id = await selected_driver_id(interaction, fahrer, fahrer_id)
     if user_id is None:
-        await interaction.response.send_message("❌ Ungültiger Fahrer.", ephemeral=True)
         return
 
     raw_updates = {
@@ -1765,12 +1785,13 @@ async def transferdriver(
 
 
 @bot.tree.command(name="removedriver", description="Entfernt einen Fahrer nach einer Sicherheitsabfrage.")
-@app_commands.describe(fahrer="Eingetragenen Fahrer suchen")
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID")
 @transfer_staff_only()
 @app_commands.guild_only()
-async def removedriver(interaction: discord.Interaction, fahrer: str) -> None:
-    user_id = parse_user_id(fahrer)
+async def removedriver(interaction: discord.Interaction, fahrer: discord.Member | None = None, fahrer_id: str | None = None) -> None:
+    user_id = await selected_driver_id(interaction, fahrer, fahrer_id)
+    if user_id is None:
+        return
     data = load_data()
     driver = find_driver(get_guild_drivers(data, interaction.guild_id), user_id) if user_id else None
     if driver is None:
@@ -1979,11 +2000,12 @@ async def transfers(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="driverhistory", description="Zeigt Transfers und dokumentierte Marktwert- und Vertragsänderungen eines Fahrers.")
-@app_commands.describe(fahrer="Eingetragenen Fahrer suchen")
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID")
 @app_commands.guild_only()
-async def driverhistory(interaction: discord.Interaction, fahrer: str):
-    uid = parse_user_id(fahrer)
+async def driverhistory(interaction: discord.Interaction, fahrer: discord.Member | None = None, fahrer_id: str | None = None):
+    uid = await selected_driver_id(interaction, fahrer, fahrer_id)
+    if uid is None:
+        return
     data = load_data()
     driver = find_driver(get_guild_drivers(data, interaction.guild_id), uid) if uid else None
     if not driver:
@@ -2007,8 +2029,7 @@ async def driverhistory(interaction: discord.Interaction, fahrer: str):
     await interaction.response.send_message(embed=embed)
 
 
-async def update_single_field(interaction, fahrer, field, value):
-    uid = parse_user_id(fahrer)
+async def update_single_field(interaction, uid, field, value):
     try:
         formatted = format_field_input(field, str(value))
     except ValueError as exc:
@@ -2032,21 +2053,23 @@ async def update_single_field(interaction, fahrer, field, value):
 
 
 @bot.tree.command(name="renewcontract", description="Setzt die neue Vertragslaufzeit eines Fahrers in Saisons.")
-@app_commands.describe(fahrer="Eingetragenen Fahrer suchen", vertrag="Neue Vertragslaufzeit insgesamt (0 = kein Vertrag)")
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID", vertrag="Neue Vertragslaufzeit insgesamt (0 = kein Vertrag)")
 @transfer_staff_only()
 @app_commands.guild_only()
-async def renewcontract(interaction: discord.Interaction, fahrer: str, vertrag: app_commands.Range[int, 0, 99]):
-    await update_single_field(interaction, fahrer, "contract", vertrag)
+async def renewcontract(interaction: discord.Interaction, vertrag: app_commands.Range[int, 0, 99], fahrer: discord.Member | None = None, fahrer_id: str | None = None):
+    uid = await selected_driver_id(interaction, fahrer, fahrer_id)
+    if uid is not None:
+        await update_single_field(interaction, uid, "contract", vertrag)
 
 
 @bot.tree.command(name="setmarketvalue", description="Setzt den Marktwert eines Fahrers.")
-@app_commands.describe(fahrer="Eingetragenen Fahrer suchen", marktwert="Marktwert in Mio. Euro")
-@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID", marktwert="Marktwert in Mio. Euro")
 @transfer_staff_only()
 @app_commands.guild_only()
-async def setmarketvalue(interaction: discord.Interaction, fahrer: str, marktwert: str):
-    await update_single_field(interaction, fahrer, "market_value", marktwert)
+async def setmarketvalue(interaction: discord.Interaction, marktwert: str, fahrer: discord.Member | None = None, fahrer_id: str | None = None):
+    uid = await selected_driver_id(interaction, fahrer, fahrer_id)
+    if uid is not None:
+        await update_single_field(interaction, uid, "market_value", marktwert)
 
 
 @bot.tree.command(name="botstatus", description="Zeigt Bot-Version, persistente Speicherung und Teamrollen.")
