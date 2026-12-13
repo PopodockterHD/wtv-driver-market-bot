@@ -4,6 +4,9 @@ import os
 import re
 import time
 import shutil
+import traceback
+import math
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import discord
@@ -19,7 +22,9 @@ DATA_FILE = (Path(VOLUME_MOUNT) / "driver_market.json") if VOLUME_MOUNT else Pat
 BACKUP_FILE = DATA_FILE.with_name("driver_market.backup.json")
 data_lock = asyncio.Lock()
 
-BOT_VERSION = "V2.3"
+BOT_VERSION = "V3.5"
+TRANSFER_ADMIN_ROLE_ID = int(os.getenv("TRANSFER_ADMIN_ROLE_ID") or "0")
+CLEAR_GLOBAL_COMMANDS = os.getenv("CLEAR_GLOBAL_COMMANDS", "0") == "1"
 # WTV-Serverfarben aus dem aktuellen Logo: Rot / Grün / Weiß.
 WTV_COLOR = discord.Color(0xD71920)
 WTV_GREEN = discord.Color(0x169B62)
@@ -38,6 +43,13 @@ TEAM_ROLES = {
     "Red Bull Racing": 1542621152831209563,
     "Ferrari": 1542621040058826842,
 }
+
+# Optional: separate Rollen-IDs auf dem Testserver, ohne Codeänderung.
+if os.getenv("TEAM_ROLES_JSON"):
+    TEAM_ROLES = {str(name): int(role_id) for name, role_id in json.loads(os.environ["TEAM_ROLES_JSON"]).items()}
+if not 1 <= len(TEAM_ROLES) <= 24 or any(not name.strip() or name.casefold() == "frei" or len(name) > 100 or role_id <= 0 for name, role_id in TEAM_ROLES.items()) or len(set(TEAM_ROLES.values())) != len(TEAM_ROLES):
+    raise ValueError("TEAM_ROLES muss 1 bis 24 eindeutige Teamnamen und Rollen-IDs enthalten.")
+
 
 TRANSFER_TEAM_CHOICES = [
     app_commands.Choice(name=team_name, value=team_name)
@@ -79,42 +91,34 @@ async def change_member_team_role(
     Bei 'Frei' werden nur die bekannten Teamrollen entfernt.
     """
     known_role_ids = set(TEAM_ROLES.values())
-    roles_to_remove = [
-        role for role in member.roles
-        if role.id in known_role_ids
-    ]
-
+    original = [role for role in member.roles if role.id in known_role_ids]
+    target = member.guild.get_role(TEAM_ROLES.get(new_team, 0)) if new_team != "Frei" else None
+    if new_team != "Frei" and target is None:
+        return False, f"Die Discord-Rolle für **{new_team}** wurde nicht gefunden."
+    me = member.guild.me
+    affected = original + ([target] if target else [])
+    if not me or not me.guild_permissions.manage_roles or any(role.managed or role >= me.top_role for role in affected):
+        return False, "Rollen verwalten fehlt oder die Bot-Rolle steht nicht über allen Teamrollen."
+    added = False
+    removed = []
     try:
-        if roles_to_remove:
-            await member.remove_roles(
-                *roles_to_remove,
-                reason="Driver Market Transfer",
-            )
-
-        if new_team != "Frei":
-            role_id = TEAM_ROLES.get(new_team)
-            role = member.guild.get_role(role_id) if role_id else None
-
-            if role is None:
-                return False, (
-                    f"Die Discord-Rolle für **{new_team}** "
-                    "wurde auf dem Server nicht gefunden."
-                )
-
-            await member.add_roles(
-                role,
-                reason="Driver Market Transfer",
-            )
-
-    except discord.Forbidden:
-        return False, (
-            "Ich darf die Teamrolle nicht ändern. "
-            "Gib dem Bot die Berechtigung **Rollen verwalten** "
-            "und stelle seine Bot-Rolle über die Teamrollen."
-        )
+        # Zuerst Zielrolle zuweisen. Bei einem Fehler bleiben bisherige Rollen erhalten.
+        if target and target not in original:
+            await member.add_roles(target, reason="Driver Market Transfer")
+            added = True
+        for role in original:
+            if role != target:
+                await member.remove_roles(role, reason="Driver Market Transfer")
+                removed.append(role)
     except discord.HTTPException as exc:
+        try:
+            if removed:
+                await member.add_roles(*removed, reason="Transfer-Rücknahme")
+            if added:
+                await member.remove_roles(target, reason="Transfer-Rücknahme")
+        except discord.HTTPException:
+            return False, "Transfer fehlgeschlagen; Rollen bitte manuell überprüfen (Rücknahme fehlgeschlagen)."
         return False, f"Discord konnte die Rollen nicht ändern: {exc}"
-
     return True, ""
 
 
@@ -142,15 +146,20 @@ def load_data() -> dict:
     Lädt bevorzugt die Hauptdatei. Falls diese beschädigt oder nicht vorhanden
     ist, wird automatisch das letzte Backup versucht.
     """
+    errors = []
     for candidate in (DATA_FILE, BACKUP_FILE):
         if not candidate.exists():
             continue
         try:
             with candidate.open("r", encoding="utf-8") as f:
-                return _prepare_data(json.load(f))
-        except (json.JSONDecodeError, OSError):
-            continue
-
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("guilds"), dict):
+                raise ValueError("Ungültiges Datenformat")
+            return _prepare_data(data)
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            errors.append(f"{candidate.name}: {exc}")
+    if errors:
+        raise RuntimeError("Daten nicht lesbar; Schreibvorgang aus Sicherheitsgründen gestoppt: " + "; ".join(errors))
     return _empty_data()
 
 
@@ -162,10 +171,16 @@ def save_data(data: dict) -> None:
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     if DATA_FILE.exists():
+        # Beschädigte Hauptdatei nicht über ein gültiges Backup kopieren.
         try:
-            shutil.copy2(DATA_FILE, BACKUP_FILE)
-        except OSError:
-            pass
+            previous = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            valid_previous = isinstance(previous, dict) and isinstance(previous.get("guilds"), dict)
+        except (OSError, ValueError):
+            valid_previous = False
+        if valid_previous:
+            backup_tmp = BACKUP_FILE.with_suffix(".tmp")
+            shutil.copy2(DATA_FILE, backup_tmp)
+            backup_tmp.replace(BACKUP_FILE)
 
     temp_file = DATA_FILE.with_suffix(".tmp")
     with temp_file.open("w", encoding="utf-8") as f:
@@ -219,6 +234,7 @@ def add_audit(
     details: str,
     *,
     season: int | None = None,
+    driver_id: int | None = None,
 ) -> None:
     if season is None:
         season = get_guild_season(data, guild_id)
@@ -230,6 +246,8 @@ def add_audit(
         "action": action,
         "details": details,
     })
+    if driver_id is not None:
+        log[-1]["driver_id"] = int(driver_id)
     # Schutz vor unbegrenzt wachsender Datei.
     if len(log) > 2000:
         del log[:-2000]
@@ -273,7 +291,7 @@ def normalize_money(raw: str, *, salary: bool = False) -> str:
         raise ValueError("Bitte nur eine Zahl eingeben, z. B. `25` oder `12,5`.")
 
     number = float(cleaned)
-    if number < 0:
+    if not math.isfinite(number) or number < 0:
         raise ValueError("Die Zahl darf nicht negativ sein.")
 
     # Große Rohwerte werden als Euro interpretiert, kleine Werte als Mio. €.
@@ -384,6 +402,21 @@ def format_driver_line(driver: dict) -> str:
     )
 
 
+def can_manage_transfers(member) -> bool:
+    return isinstance(member, discord.Member) and (
+        member.guild_permissions.administrator or
+        (TRANSFER_ADMIN_ROLE_ID > 0 and any(role.id == TRANSFER_ADMIN_ROLE_ID for role in member.roles))
+    )
+
+
+def transfer_staff_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if can_manage_transfers(interaction.user):
+            return True
+        raise app_commands.CheckFailure("Transferleitung oder Administrator erforderlich.")
+    return app_commands.check(predicate)
+
+
 class TransferBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -391,14 +424,22 @@ class TransferBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-            print(f"{len(synced)} Slash-Commands mit Server {GUILD_ID} synchronisiert.")
-        else:
-            synced = await self.tree.sync()
-            print(f"{len(synced)} globale Slash-Commands synchronisiert.")
+        if not GUILD_ID:
+            raise RuntimeError("GUILD_ID fehlt. Bitte Server-ID in Railway setzen.")
+        guild = discord.Object(id=int(GUILD_ID))
+        self.tree.copy_global_to(guild=guild)
+        synced = await self.tree.sync(guild=guild)
+        print(f"{len(synced)} Slash-Commands mit Server {GUILD_ID} synchronisiert: " + ", ".join(c.name for c in synced), flush=True)
+        if CLEAR_GLOBAL_COMMANDS:
+            local_commands = self.tree.get_commands()
+            try:
+                self.tree.clear_commands(guild=None)
+                await self.tree.sync()
+                print("Alte globale Commands entfernt (Guild-Commands bleiben bestehen).", flush=True)
+            finally:
+                for command in local_commands:
+                    self.tree.add_command(command)
+
 
 
 bot = TransferBot()
@@ -658,6 +699,8 @@ def format_field_input(field_key: str, raw: str) -> str:
     if kind == "contract":
         return normalize_contract(raw)
     value = raw.strip()
+    if len(value) > 500:
+        raise ValueError("Text darf maximal 500 Zeichen lang sein.")
     return value if value else "-"
 
 
@@ -1078,7 +1121,7 @@ class RemoveDriverView(discord.ui.View):
         self.actor_id = actor_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.actor_id:
+        if interaction.user.id != self.actor_id or not can_manage_transfers(interaction.user):
             await interaction.response.send_message("❌ Diese Bestätigung gehört nicht dir.", ephemeral=True)
             return False
         return True
@@ -1099,6 +1142,7 @@ class RemoveDriverView(discord.ui.View):
                 interaction.user.id,
                 "driver_removed",
                 f"{self.driver_name} wurde aus dem Fahrermarkt entfernt.",
+                driver_id=self.driver_id,
             )
             save_data(data)
         for item in self.children:
@@ -1193,11 +1237,12 @@ async def driverinfo(interaction: discord.Interaction, fahrer: str) -> None:
 async def help_command(interaction: discord.Interaction) -> None:
     season = get_guild_season(load_data(), interaction.guild_id)
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    is_staff = can_manage_transfers(interaction.user)
     embed = discord.Embed(
         title="📖 WTV DRIVER MARKET • HELP",
         description=(
             f"**{BOT_VERSION}** • Saison {season}\n"
-            f"Dein Zugriff: {'✅ Administrator' if is_admin else '🌍 Öffentlich'}"
+            f"Dein Zugriff: {'✅ Administrator' if is_admin else 'Transferleitung' if is_staff else '🌍 Öffentlich'}"
         ),
         color=WTV_COLOR,
     )
@@ -1205,18 +1250,20 @@ async def help_command(interaction: discord.Interaction) -> None:
         name="🌍 Öffentlich",
         value=(
             "`/drivermarket` • `/alldrivers` • `/driverinfo`\n"
-            "`/seasonstatus` • `/version` • `/help`"
+            "`/seasonstatus` • `/version` • `/help`\n"
+            "`/topmarketvalue` • `/driverhistory` • `/transfers`"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🛡️ Administrator",
+        name="🛠️ Transferleitung / Administrator",
         value=(
             "`/adddriver` • `/editdriver` • `/transferdriver`\n"
-            "`/removedriver` • `/saison` • `/datastatus` • `/auditlog`"
+            "`/removedriver` • `/renewcontract` • `/setmarketvalue` • `/botstatus`"
         ),
         inline=False,
     )
+    embed.add_field(name="🛡️ Administrator", value="`/saison` • `/newseason` • `/undoseason` • `/datastatus` • `/auditlog`", inline=False)
     embed.set_footer(text=f"WTV Driver Market • {BOT_VERSION}")
     await interaction.response.send_message(embed=embed)
 
@@ -1226,10 +1273,10 @@ async def help_command(interaction: discord.Interaction) -> None:
 async def version(interaction: discord.Interaction) -> None:
     persistent = storage_is_persistent()
     embed = discord.Embed(title=f"🤖 WTV Driver Market {BOT_VERSION}", color=WTV_COLOR)
-    embed.add_field(name="Version", value="✅ Stabile Hauptversion", inline=True)
+    embed.add_field(name="Version", value="Vereinte Hauptversion", inline=True)
     embed.add_field(name="Speicher", value="✅ Railway Volume" if persistent else "⚠️ Lokaler Speicher", inline=True)
     embed.add_field(name="Commands", value=str(len(bot.tree.get_commands())), inline=True)
-    embed.set_footer(text="WTV Driver Market • stabile Hauptversion")
+    embed.set_footer(text="WTV Driver Market • V3.5")
     await interaction.response.send_message(embed=embed)
 
 
@@ -1278,6 +1325,8 @@ async def saison(interaction: discord.Interaction, nummer: app_commands.Range[in
         data = load_data()
         old_season = get_guild_season(data, interaction.guild_id)
         set_guild_season(data, interaction.guild_id, nummer)
+        if old_season != nummer:
+            data.get("season_undo_v35", {}).pop(str(interaction.guild_id), None)
         add_audit(
             data,
             interaction.guild_id,
@@ -1310,7 +1359,7 @@ async def saison(interaction: discord.Interaction, nummer: app_commands.Range[in
     team_kuendigung="Optional: Bedingung, unter der das Team kündigen darf",
 )
 @app_commands.autocomplete(fahrer=guild_member_autocomplete)
-@app_commands.checks.has_permissions(administrator=True)
+@transfer_staff_only()
 @app_commands.guild_only()
 async def adddriver(
     interaction: discord.Interaction,
@@ -1352,6 +1401,10 @@ async def adddriver(
         await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
         return
 
+    missing = [name for name, rid in TEAM_ROLES.items() if not interaction.guild.get_role(rid)]
+    if missing:
+        await interaction.response.send_message("❌ Teamrollen fehlen auf diesem Server: " + ", ".join(missing) + ". TEAM_ROLES_JSON bzw. Rollen-IDs überprüfen.", ephemeral=True)
+        return
     team = get_team_from_member(member)
 
     async with data_lock:
@@ -1392,6 +1445,7 @@ async def adddriver(
             interaction.user.id,
             audit_action,
             audit_details,
+            driver_id=member.id,
         )
         save_data(data)
 
@@ -1444,7 +1498,7 @@ async def adddriver(
     team_kuendigung="Optional: Bedingung für vorzeitige Kündigung durch das Team",
 )
 @app_commands.autocomplete(fahrer=registered_driver_autocomplete)
-@app_commands.checks.has_permissions(administrator=True)
+@transfer_staff_only()
 @app_commands.guild_only()
 async def editdriver(
     interaction: discord.Interaction,
@@ -1517,6 +1571,7 @@ async def editdriver(
                 interaction.user.id,
                 AUDIT_ACTION_FOR_FIELD[field_key],
                 f"{driver['name']}: {label} von '{old_value}' auf '{new_value}' geändert.",
+                driver_id=user_id,
             )
 
         if changed_lines:
@@ -1555,7 +1610,7 @@ async def editdriver(
 )
 @app_commands.autocomplete(fahrer=registered_driver_autocomplete)
 @app_commands.choices(neues_team=TRANSFER_TEAM_CHOICES)
-@app_commands.checks.has_permissions(administrator=True)
+@transfer_staff_only()
 @app_commands.guild_only()
 async def transferdriver(
     interaction: discord.Interaction,
@@ -1619,27 +1674,21 @@ async def transferdriver(
         await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
         return
 
-    role_ok, role_error = await change_member_team_role(member, target_team)
-    if not role_ok:
-        await interaction.response.send_message(
-            f"❌ Transfer nicht durchgeführt.\n{role_error}",
-            ephemeral=True,
-        )
-        return
-
+    await interaction.response.defer(ephemeral=True)
     changed_lines: list[str] = []
-
     async with data_lock:
         data = load_data()
-        drivers = get_guild_drivers(data, interaction.guild_id)
-        driver = find_driver(drivers, member.id)
+        driver = find_driver(get_guild_drivers(data, interaction.guild_id), member.id)
         if driver is None:
-            await interaction.response.send_message(
-                "❌ Fahrer wurde während des Transfers nicht gefunden.",
-                ephemeral=True,
-            )
+            await interaction.followup.send("❌ Fahrer wurde nicht gefunden.", ephemeral=True)
             return
-
+        if driver.get("team", "Frei") == target_team:
+            await interaction.followup.send("❌ Der Fahrer ist bereits in diesem Team.", ephemeral=True)
+            return
+        role_ok, role_error = await change_member_team_role(member, target_team)
+        if not role_ok:
+            await interaction.followup.send(f"❌ Transfer nicht durchgeführt.\n{role_error}", ephemeral=True)
+            return
         old_team = driver.get("team", "Frei")
         driver["name"] = member.display_name
         driver["team"] = target_team
@@ -1661,6 +1710,7 @@ async def transferdriver(
                 interaction.user.id,
                 AUDIT_ACTION_FOR_FIELD[field_key],
                 f"{driver['name']} beim Transfer: {label} von '{old_value}' auf '{new_value}' geändert.",
+                driver_id=member.id,
             )
 
         season = get_guild_season(data, interaction.guild_id)
@@ -1683,7 +1733,17 @@ async def transferdriver(
             f"{member.display_name}: {old_team} → {target_team}.",
             season=season,
         )
-        save_data(data)
+        try:
+            save_data(data)
+        except Exception as exc:
+            try:
+                fresh_member = await member.guild.fetch_member(member.id)
+                restored, detail = await change_member_team_role(fresh_member, old_team)
+            except Exception as rollback_exc:
+                restored, detail = False, str(rollback_exc)
+            print(f"Transfer-Speicherfehler: {exc!r}; Rollen-Rücknahme: {restored} {detail}", flush=True)
+            await interaction.followup.send("❌ Daten konnten nicht gespeichert werden. " + ("Teamrolle wurde zurückgesetzt." if restored else "Bitte Teamrollen manuell prüfen."), ephemeral=True)
+            return
 
     embed = discord.Embed(
         title="🔄 Transfer durchgeführt",
@@ -1698,18 +1758,18 @@ async def transferdriver(
     if changed_lines:
         embed.add_field(
             name="Zusätzlich geändert",
-            value="\n".join(changed_lines),
+            value=bounded_lines(changed_lines, limit=1024),
             inline=False,
         )
 
     embed.set_footer(text=f"WTV Driver Market • {BOT_VERSION}")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="removedriver", description="Entfernt einen Fahrer nach einer Sicherheitsabfrage.")
 @app_commands.describe(fahrer="Eingetragenen Fahrer suchen")
 @app_commands.autocomplete(fahrer=registered_driver_autocomplete)
-@app_commands.checks.has_permissions(administrator=True)
+@transfer_staff_only()
 @app_commands.guild_only()
 async def removedriver(interaction: discord.Interaction, fahrer: str) -> None:
     user_id = parse_user_id(fahrer)
@@ -1789,11 +1849,266 @@ async def auditlog(interaction: discord.Interaction, anzahl: app_commands.Range[
         lines.append(f"<t:{ts}:g> • **S{season}** • <@{actor}>\n{details}")
     embed = discord.Embed(
         title="🧾 Audit Log",
-        description="\n\n".join(lines),
+        description=bounded_lines(lines),
         color=WTV_COLOR,
     )
     embed.set_footer(text=f"Letzte {min(int(anzahl), len(logs))} Einträge • {BOT_VERSION}")
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# =========================================================
+# V3.5 – zusätzliche Auswertung und Vertragsverwaltung
+# =========================================================
+
+def bounded_lines(lines, limit=3900):
+    text = "\n\n".join(lines)
+    return text if len(text) <= limit else text[:limit - 22] + "\n… Anzeige gekürzt."
+
+
+def market_value_euro(value):
+    """Normalisierte Mio.-Beträge und ältere freie numerische Einträge."""
+    text = str(value).strip().lower()
+    match = re.search(r"[-+]?\d[\d.,]*", text)
+    if not match:
+        return Decimal("-Infinity")
+    number = match.group()
+    if "," in number:
+        if "." in number and number.rfind(".") > number.rfind(","):
+            number = number.replace(",", "")
+        else:
+            number = number.replace(".", "").replace(",", ".")
+    elif number.count(".") > 1 or ("mio" not in text and "million" not in text and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", number)):
+        number = number.replace(".", "")
+    try:
+        n = Decimal(number)
+    except InvalidOperation:
+        return Decimal("-Infinity")
+    if "mrd" in text or "milliard" in text:
+        return n * 1_000_000_000
+    if "mio" in text or "million" in text:
+        return n * 1_000_000
+    if "tsd" in text or re.search(r"\bk\b", text):
+        return n * 1000
+    return n if abs(n) >= 10000 else n * 1_000_000
+
+
+def transfer_fields(entry):
+    """V2.3-Felder sind führend; ältere V3-Daten bleiben lesbar."""
+    return (
+        parse_user_id(entry.get("driver_id", entry.get("user_id"))),
+        str(entry.get("driver_name", entry.get("name", "Unbekannt"))),
+        str(entry.get("from_team", entry.get("from", "Unbekannt"))),
+        str(entry.get("to_team", entry.get("to", "Unbekannt"))),
+    )
+
+
+def transfer_line(entry):
+    _, name, old, new = transfer_fields(entry)
+    return f"<t:{int(entry.get('timestamp', 0))}:d> • **{name}**\n{display_team(old)} → {display_team(new)} • Saison {entry.get('season', '?')}"
+
+
+def contract_next_season(contract):
+    text = str(contract).strip()
+    if text.casefold() == "kein vertrag":
+        return text
+    match = re.fullmatch(r"(\d+)\s*(?:saisons?|seasons?)?", text, re.I)
+    if not match or int(match.group(1)) > 99:
+        return text
+    return normalize_contract(str(max(0, int(match.group(1)) - 1)))
+
+
+def apply_new_season(data, guild_id, actor_id):
+    """Speichert nur die geänderten Vertragslaufzeiten für ein sicheres Undo."""
+    old_season = get_guild_season(data, guild_id)
+    if old_season >= 999:
+        return None
+    changes = {}
+    for driver in get_guild_drivers(data, guild_id):
+        previous = str(driver.get("contract", "-"))
+        after = contract_next_season(previous)
+        if previous != after:
+            changes[str(driver["user_id"])] = {"before": previous, "after": after}
+            driver["contract"] = after
+            add_audit(data, guild_id, actor_id, "contract_changed", f"{driver.get('name', 'Fahrer')}: {previous} → {after} (Saisonwechsel).", season=old_season + 1, driver_id=driver["user_id"])
+    data.setdefault("season_undo_v35", {})[str(guild_id)] = {"previous_season": old_season, "new_season": old_season+1, "changes": changes}
+    set_guild_season(data, guild_id, old_season+1)
+    add_audit(data, guild_id, actor_id, "new_season", f"Saison {old_season} → {old_season+1}; {len(changes)} Verträge verkürzt.")
+    return old_season, old_season+1, len(changes)
+
+
+def apply_undo_season(data, guild_id, actor_id):
+    undo = data.get("season_undo_v35", {}).get(str(guild_id))
+    if not undo or get_guild_season(data, guild_id) != undo["new_season"]:
+        return None
+    # Verhindert Überschreiben späterer Vertragsänderungen oder gelöschter Fahrer.
+    drivers = get_guild_drivers(data, guild_id)
+    for uid, values in undo["changes"].items():
+        driver = find_driver(drivers, int(uid))
+        if not driver or driver.get("contract") != values["after"]:
+            raise ValueError("Ein betroffener Vertrag wurde inzwischen geändert oder der Fahrer entfernt. Undo zur Datensicherheit abgebrochen.")
+    for uid, values in undo["changes"].items():
+        driver = find_driver(drivers, int(uid))
+        driver["contract"] = values["before"]
+        add_audit(data, guild_id, actor_id, "contract_changed", f"{driver.get('name', 'Fahrer')}: {values['after']} → {values['before']} (Saison-Undo).", season=undo["previous_season"], driver_id=int(uid))
+    set_guild_season(data, guild_id, undo["previous_season"])
+    data["season_undo_v35"].pop(str(guild_id))
+    add_audit(data, guild_id, actor_id, "undo_season", f"Saison {undo['new_season']} → {undo['previous_season']}.")
+    return undo["new_season"], undo["previous_season"], len(undo["changes"])
+
+
+@bot.tree.command(name="topmarketvalue", description="Zeigt die zehn höchsten Marktwerte.")
+@app_commands.guild_only()
+async def topmarketvalue(interaction: discord.Interaction):
+    data = load_data()
+    drivers = get_guild_drivers(data, interaction.guild_id)
+    if not drivers:
+        await interaction.response.send_message("ℹ️ Noch keine Fahrer eingetragen.", ephemeral=True)
+        return
+    ranked = sorted(drivers, key=lambda d: market_value_euro(d.get("market_value", "-")), reverse=True)[:10]
+    lines = [f"**{i}. {d.get('name', 'Unbekannt')}** — {d.get('market_value', '-')}\n{display_team(d.get('team', 'Frei'))}" for i, d in enumerate(ranked, 1)]
+    await interaction.response.send_message(embed=discord.Embed(title="💰 TOP MARKET VALUE", description=bounded_lines(lines), color=WTV_COLOR))
+
+
+@bot.tree.command(name="transfers", description="Zeigt die letzten Transfers der Liga.")
+@app_commands.guild_only()
+async def transfers(interaction: discord.Interaction):
+    events = get_guild_transfers(load_data(), interaction.guild_id)
+    if not events:
+        await interaction.response.send_message("ℹ️ Noch keine Transfers gespeichert.", ephemeral=True)
+        return
+    lines = [transfer_line(e) for e in sorted(events, key=lambda e: int(e.get("timestamp", 0)), reverse=True)[:15]]
+    await interaction.response.send_message(embed=discord.Embed(title="🔄 LETZTE TRANSFERS", description=bounded_lines(lines), color=WTV_COLOR))
+
+
+@bot.tree.command(name="driverhistory", description="Zeigt Transfers und dokumentierte Marktwert- und Vertragsänderungen eines Fahrers.")
+@app_commands.describe(fahrer="Eingetragenen Fahrer suchen")
+@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@app_commands.guild_only()
+async def driverhistory(interaction: discord.Interaction, fahrer: str):
+    uid = parse_user_id(fahrer)
+    data = load_data()
+    driver = find_driver(get_guild_drivers(data, interaction.guild_id), uid) if uid else None
+    if not driver:
+        await interaction.response.send_message("❌ Dieser Fahrer ist nicht eingetragen.", ephemeral=True)
+        return
+    events = [(int(e.get("timestamp", 0)), transfer_line(e)) for e in get_guild_transfers(data, interaction.guild_id) if transfer_fields(e)[0] == uid]
+    for e in get_guild_audit(data, interaction.guild_id):
+        if parse_user_id(e.get("driver_id")) == uid and e.get("action") in {"driver_added", "market_value_changed", "contract_changed"}:
+            ts = int(e.get("timestamp", 0))
+            events.append((ts, f"<t:{ts}:d> • {e.get('details', '')}"))
+    # V3.4 kann bereits eigene Historieneinträge haben; ältere V2.3-Audits
+    # ohne ID werden nicht anhand möglicherweise mehrdeutiger Namen zugeordnet.
+    legacy = driver.get("history", [])
+    for e in legacy:
+        if isinstance(e, dict) and e.get("text"):
+            ts = int(e.get("timestamp", 0))
+            events.append((ts, f"<t:{ts}:d> • {e['text']}"))
+    lines = list(dict.fromkeys(line for _, line in sorted(events, reverse=True)))[:15]
+    embed = discord.Embed(title=f"📚 DRIVER HISTORY • {driver.get('name', 'Fahrer')}"[:256], description=bounded_lines(lines) or "Noch keine eindeutig zuordenbaren Historien-Einträge vorhanden.", color=WTV_COLOR)
+    embed.set_footer(text="Letzte 15 Einträge • ältere Audit-Daten ohne Fahrer-ID bleiben im /auditlog.")
+    await interaction.response.send_message(embed=embed)
+
+
+async def update_single_field(interaction, fahrer, field, value):
+    uid = parse_user_id(fahrer)
+    try:
+        formatted = format_field_input(field, str(value))
+    except ValueError as exc:
+        await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        return
+    async with data_lock:
+        data = load_data()
+        driver = find_driver(get_guild_drivers(data, interaction.guild_id), uid) if uid else None
+        if not driver:
+            await interaction.response.send_message("❌ Fahrer wurde nicht gefunden.", ephemeral=True)
+            return
+        old = driver.get(field, "-")
+        if old == formatted:
+            await interaction.response.send_message("ℹ️ Der Wert ist bereits gespeichert.", ephemeral=True)
+            return
+        driver[field] = formatted
+        label = EDIT_FIELDS[field][0]
+        add_audit(data, interaction.guild_id, interaction.user.id, AUDIT_ACTION_FOR_FIELD[field], f"{driver['name']}: {label} {old} → {formatted}.", driver_id=uid)
+        save_data(data)
+    await interaction.response.send_message(embed=discord.Embed(title=f"✅ {label} aktualisiert", description=f"**{driver['name']}**\n{old} → **{formatted}**", color=SUCCESS_COLOR), ephemeral=True)
+
+
+@bot.tree.command(name="renewcontract", description="Setzt die neue Vertragslaufzeit eines Fahrers in Saisons.")
+@app_commands.describe(fahrer="Eingetragenen Fahrer suchen", vertrag="Neue Vertragslaufzeit insgesamt (0 = kein Vertrag)")
+@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@transfer_staff_only()
+@app_commands.guild_only()
+async def renewcontract(interaction: discord.Interaction, fahrer: str, vertrag: app_commands.Range[int, 0, 99]):
+    await update_single_field(interaction, fahrer, "contract", vertrag)
+
+
+@bot.tree.command(name="setmarketvalue", description="Setzt den Marktwert eines Fahrers.")
+@app_commands.describe(fahrer="Eingetragenen Fahrer suchen", marktwert="Marktwert in Mio. Euro")
+@app_commands.autocomplete(fahrer=registered_driver_autocomplete)
+@transfer_staff_only()
+@app_commands.guild_only()
+async def setmarketvalue(interaction: discord.Interaction, fahrer: str, marktwert: str):
+    await update_single_field(interaction, fahrer, "market_value", marktwert)
+
+
+@bot.tree.command(name="botstatus", description="Zeigt Bot-Version, persistente Speicherung und Teamrollen.")
+@transfer_staff_only()
+@app_commands.guild_only()
+async def botstatus(interaction: discord.Interaction):
+    data = load_data()
+    guild = interaction.guild
+    roles = [f"{'✅' if guild.get_role(role_id) else '❌'} {name}" for name, role_id in TEAM_ROLES.items()]
+    me = guild.me
+    embed = discord.Embed(title=f"🤖 WTV Driver Market {BOT_VERSION}", color=WTV_COLOR)
+    embed.add_field(name="Commands", value=str(len(bot.tree.get_commands())))
+    embed.add_field(name="Speicher", value="✅ Railway Volume" if storage_is_persistent() else "⚠️ Lokal")
+    embed.add_field(name="Fahrer", value=str(len(get_guild_drivers(data, interaction.guild_id))))
+    embed.add_field(name="Rollen verwalten", value="✅" if me and me.guild_permissions.manage_roles else "❌", inline=True)
+    embed.add_field(name="Transferleitung", value=f"<@&{TRANSFER_ADMIN_ROLE_ID}>" if TRANSFER_ADMIN_ROLE_ID else "Nur Administratoren", inline=False)
+    embed.add_field(name="Teamrollen", value="\n".join(roles)[:1020], inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="newseason", description="Startet eine neue Saison und verkürzt Verträge um eine Saison.")
+@app_commands.describe(bestaetigen="Ja = Saisonwechsel durchführen; Nein = abbrechen")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+async def newseason(interaction: discord.Interaction, bestaetigen: bool):
+    if not bestaetigen:
+        await interaction.response.send_message("ℹ️ Abgebrochen. Keine Daten geändert.", ephemeral=True)
+        return
+    async with data_lock:
+        data = load_data()
+        result = apply_new_season(data, interaction.guild_id, interaction.user.id)
+        if result is None:
+            await interaction.response.send_message("❌ Saisonlimit erreicht.", ephemeral=True)
+            return
+        save_data(data)
+    old, new, n = result
+    await interaction.response.send_message(f"✅ Saison {old} → {new}. {n} Vertragslaufzeiten aktualisiert. Undo mit /undoseason möglich.", ephemeral=True)
+
+
+@bot.tree.command(name="undoseason", description="Macht den letzten Saisonwechsel sicher rückgängig.")
+@app_commands.describe(bestaetigen="Ja = letzten Saisonwechsel rückgängig machen")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+async def undoseason(interaction: discord.Interaction, bestaetigen: bool):
+    if not bestaetigen:
+        await interaction.response.send_message("ℹ️ Abgebrochen. Keine Daten geändert.", ephemeral=True)
+        return
+    async with data_lock:
+        data = load_data()
+        try:
+            result = apply_undo_season(data, interaction.guild_id, interaction.user.id)
+        except ValueError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+            return
+        if result is None:
+            await interaction.response.send_message("ℹ️ Kein rückgängig machbarer Saisonwechsel vorhanden.", ephemeral=True)
+            return
+        save_data(data)
+    old, new, n = result
+    await interaction.response.send_message(f"✅ Saison {old} → {new}. {n} Vertragslaufzeiten wiederhergestellt.", ephemeral=True)
 
 
 @bot.tree.error
@@ -1804,9 +2119,16 @@ async def on_app_command_error(
         message = "❌ Dafür brauchst du die Discord-Berechtigung **Administrator**."
     elif isinstance(error, app_commands.CommandOnCooldown):
         message = "⏳ Bitte warte kurz und versuche es erneut."
+    elif isinstance(error, app_commands.CommandNotFound):
+        print(f"Command-Fehler: {error!r}", flush=True)
+        message = "❌ Dieser Command gehört nicht zur laufenden Bot-Version. Bitte Commands neu synchronisieren."
+    elif isinstance(error, app_commands.CheckFailure):
+        message = "❌ Dafür brauchst du Administrator-Rechte oder die konfigurierte Transferleitung."
     else:
-        print(f"Command-Fehler: {error}")
-        message = "❌ Beim Ausführen des Commands ist ein Fehler aufgetreten."
+        original = getattr(error, "original", error)
+        print(f"Command-Fehler [{getattr(interaction.command, 'name', '?')}]: {original!r}", flush=True)
+        traceback.print_exception(type(original), original, original.__traceback__)
+        message = "❌ Beim Ausführen des Commands ist ein Fehler aufgetreten. Details stehen in Railway."
 
     if interaction.response.is_done():
         await interaction.followup.send(message, ephemeral=True)
@@ -1821,7 +2143,7 @@ async def on_ready() -> None:
     print(f"Speicher: {DATA_FILE} ({storage})")
 
 
-if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN fehlt in der .env-Datei.")
-
-bot.run(TOKEN)
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("DISCORD_TOKEN fehlt.")
+    bot.run(TOKEN)
