@@ -22,9 +22,27 @@ DATA_FILE = (Path(VOLUME_MOUNT) / "driver_market.json") if VOLUME_MOUNT else Pat
 BACKUP_FILE = DATA_FILE.with_name("driver_market.backup.json")
 data_lock = asyncio.Lock()
 
-BOT_VERSION = "V3.5.2"
+BOT_VERSION = "V3.6"
 TRANSFER_ADMIN_ROLE_ID = int(os.getenv("TRANSFER_ADMIN_ROLE_ID") or "0")
 CLEAR_GLOBAL_COMMANDS = os.getenv("CLEAR_GLOBAL_COMMANDS", "0") == "1"
+# IDs sind vorzuziehen; ohne ID wird nur ein eindeutiger exakter Rollenname erkannt.
+STATUS_ROLE_ENV = {
+    "l1": ("LIGA1_ROLE_ID", ("Liga 1", "L1")),
+    "l2": ("LIGA2_ROLE_ID", ("Liga 2", "L2")),
+    "reserve": ("ERSATZFAHRER_ROLE_ID", ("Ersatzfahrer", "EF")),
+}
+STATUS_LABELS = {
+    "l1_regular": "Liga 1 · Stammfahrer",
+    "l2_regular": "Liga 2 · Stammfahrer",
+    "l1_reserve": "Liga 1 · Ersatzfahrer",
+    "l2_reserve": "Liga 2 · Ersatzfahrer",
+    "both_reserve": "Liga 1 & 2 · Ersatzfahrer",
+    "reserve": "Ersatzfahrer · Liga offen",
+    "conflict": "Liga 1 & 2 · Rollen prüfen",
+    "unassigned": "Nicht zugeordnet",
+    "unknown": "Status nicht verifiziert",
+}
+STATUS_ORDER = tuple(STATUS_LABELS)
 # WTV-Serverfarben aus dem aktuellen Logo: Rot / Grün / Weiß.
 WTV_COLOR = discord.Color(0xD71920)
 WTV_GREEN = discord.Color(0x169B62)
@@ -80,6 +98,103 @@ def get_team_from_member(member: discord.Member) -> str:
             return team_name
 
     return "Frei"
+
+
+def resolve_status_roles(guild):
+    """Keine falsche Stammfahrer-Zuordnung, wenn die EF-Rolle fehlt."""
+    found = {}
+    diagnostics = []
+    for key, (env, aliases) in STATUS_ROLE_ENV.items():
+        raw = os.getenv(env, "").strip()
+        if raw:
+            role = guild.get_role(int(raw)) if raw.isdecimal() and len(raw) <= 20 else None
+        else:
+            matches = [r for r in getattr(guild, "roles", []) if r.name.strip().casefold() in {a.casefold() for a in aliases}]
+            role = matches[0] if len(matches) == 1 else None
+        if role and getattr(role, "id", None):
+            found[key] = role.id
+            diagnostics.append(f"✅ {env}: <@&{role.id}>")
+        else:
+            diagnostics.append(f"❌ {env}: Rolle nicht eindeutig gefunden")
+    if len(set(found.values())) != len(found):
+        diagnostics.append("❌ Liga-/EF-Rollen müssen unterschiedliche IDs haben")
+        return None, diagnostics
+    return (found if len(found) == 3 else None), diagnostics
+
+
+def classify_roles(role_ids, config):
+    if config is None:
+        return None
+    l1 = config["l1"] in role_ids
+    l2 = config["l2"] in role_ids
+    reserve = config["reserve"] in role_ids
+    if reserve:
+        return "both_reserve" if l1 and l2 else "l1_reserve" if l1 else "l2_reserve" if l2 else "reserve"
+    if l1 and l2:
+        return "conflict"
+    return "l1_regular" if l1 else "l2_regular" if l2 else "unassigned"
+
+
+def member_status(member, config=None):
+    if config is None:
+        config, _ = resolve_status_roles(member.guild)
+    return classify_roles({r.id for r in member.roles}, config)
+
+
+def status_label(status):
+    return STATUS_LABELS.get(status, STATUS_LABELS["unknown"])
+
+
+def driver_status_label(driver):
+    return status_label(driver.get("driver_status"))
+
+
+def set_driver_status(data, guild_id, driver, status):
+    # Fehlende Konfiguration / Cache nie als tatsächlichen Rollenwechsel speichern.
+    if status is None:
+        return False
+    old = driver.get("driver_status")
+    if old == status:
+        return False
+    driver["driver_status"] = status
+    if old is not None:
+        add_audit(data, guild_id, 0, "driver_status_changed",
+                  f"{driver.get('name', 'Fahrer')}: {status_label(old)} → {status_label(status)} (Discord-Rollen).",
+                  driver_id=driver["user_id"])
+    return True
+
+
+async def sync_member_status(member):
+    status = member_status(member)
+    if status is None:
+        return
+    async with data_lock:
+        data = load_data()
+        driver = find_driver(get_guild_drivers(data, member.guild.id), member.id)
+        if driver and set_driver_status(data, member.guild.id, driver, status):
+            save_data(data)
+
+
+async def status_snapshot(guild):
+    """Erfasst die aktuellen Cache-Rollen aller registrierten Fahrer; keine Teams/Verträge ändern."""
+    config, _ = resolve_status_roles(guild)
+    async with data_lock:
+        data = load_data()
+        drivers = get_guild_drivers(data, guild.id)
+        changed = False
+        snapshot = []
+        for driver in drivers:
+            member = guild.get_member(int(driver["user_id"]))
+            current = member_status(member, config) if member is not None and config is not None else None
+            changed = set_driver_status(data, guild.id, driver, current) or changed
+            display = dict(driver)
+            # Ein früher gespeicherter Status ist keine Bestätigung der aktuellen Rollen.
+            if current is None:
+                display["driver_status"] = "unknown"
+            snapshot.append(display)
+        if changed:
+            save_data(data)
+        return snapshot, get_guild_season(data, guild.id)
 
 
 async def change_member_team_role(
@@ -213,6 +328,9 @@ def get_guild_season(data: dict, guild_id: int) -> int:
 
 def set_guild_season(data: dict, guild_id: int, season: int) -> None:
     seasons = data.setdefault("seasons", {})
+    if int(seasons.get(str(guild_id), 1)) != int(season):
+        revisions = data.setdefault("season_revisions_v36", {})
+        revisions[str(guild_id)] = int(revisions.get(str(guild_id), 0)) + 1
     seasons[str(guild_id)] = int(season)
 
 
@@ -420,7 +538,7 @@ async def registered_driver_autocomplete(
 
 def format_driver_line(driver: dict) -> str:
     return (
-        f"**{driver['name']}** — {driver['team']} / "
+        f"**{driver['name']}** — {driver['team']} / {driver_status_label(driver)} / "
         f"{driver['contract']} / {driver['market_value']}"
     )
 
@@ -477,6 +595,12 @@ class MarketView(discord.ui.View):
     ):
         super().__init__(timeout=300)
         self.teams = teams
+        self.pages = []
+        for team, roster in teams:
+            for status in STATUS_ORDER:
+                group = sorted((d for d in roster if (d.get("driver_status") if d.get("driver_status") in STATUS_LABELS else "unknown") == status), key=lambda d: d.get("name", "").casefold())
+                for offset in range(0, len(group), 4):
+                    self.pages.append((team, status, len(roster), len(group), offset, group[offset:offset+4]))
         self.author_id = author_id
         self.season = season
         self.index = 0
@@ -485,16 +609,16 @@ class MarketView(discord.ui.View):
 
     def update_buttons(self) -> None:
         self.previous.disabled = self.index <= 0
-        self.next.disabled = self.index >= len(self.teams) - 1
+        self.next.disabled = self.index >= len(self.pages) - 1
 
     def make_embed(self) -> discord.Embed:
-        team_name, drivers = self.teams[self.index]
+        team_name, status, team_count, group_count, offset, drivers = self.pages[self.index]
 
         team_role = get_team_role_mention(team_name)
 
         description = (
             f"**Saison {self.season}**\n"
-            f"Team {self.index + 1} von {len(self.teams)}"
+            f"**{status_label(status)}** · {group_count} Fahrer\nTeam insgesamt: {team_count} Fahrer"
         )
         if team_role:
             description += f"\n**Team:** {team_role}"
@@ -505,9 +629,9 @@ class MarketView(discord.ui.View):
             color=WTV_COLOR,
         )
 
-        for number, driver in enumerate(drivers, start=1):
+        for number, driver in enumerate(drivers, start=offset+1):
             embed.add_field(
-                name=f"{number}. {driver['name']}",
+                name=f"{number}. {driver['name']}"[:256],
                 value=(
                     f"**Discord:** <@{driver['user_id']}>\n"
                     f"**Marktwert:** {driver['market_value']}\n"
@@ -515,11 +639,11 @@ class MarketView(discord.ui.View):
                     f"**Ausstiegsklausel:** {driver['release_clause']}\n"
                     f"**Gehalt:** {driver['salary']}\n"
                     f"**Boni:** {driver['bonuses']}"
-                ),
+                )[:1024],
                 inline=False,
             )
 
-        embed.set_footer(text="◀ ▶ zum Wechseln des Teams")
+        embed.set_footer(text=f"Seite {self.index+1}/{len(self.pages)} • ◀ ▶ Fahrergruppen wechseln • {BOT_VERSION}")
         return embed
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -535,7 +659,7 @@ class MarketView(discord.ui.View):
     async def previous(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.index -= 1
+        self.index = max(0, self.index - 1)
         self.update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
@@ -543,7 +667,7 @@ class MarketView(discord.ui.View):
     async def next(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.index += 1
+        self.index = min(len(self.pages)-1, self.index+1)
         self.update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
@@ -585,14 +709,14 @@ class AllDriversView(discord.ui.View):
         end = start + self.per_page
         page_drivers = self.drivers[start:end]
 
-        lines = [format_driver_line(driver) for driver in page_drivers]
+        lines = [format_driver_line(driver)[:250] for driver in page_drivers]
         embed = discord.Embed(
             title=f"👥 Alle Fahrer • Saison {self.season}",
             description="\n".join(lines),
             color=WTV_COLOR,
         )
         embed.set_footer(
-            text=f"Seite {self.index + 1}/{self.page_count} • Name — Team / Vertrag / Marktwert"
+            text=f"Seite {self.index + 1}/{self.page_count} • Name — Team / Status / Vertrag / Marktwert"
         )
         return embed
 
@@ -609,7 +733,7 @@ class AllDriversView(discord.ui.View):
     async def previous(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.index -= 1
+        self.index = max(0, self.index - 1)
         self.update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
@@ -617,7 +741,7 @@ class AllDriversView(discord.ui.View):
     async def next(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.index += 1
+        self.index = min(self.page_count-1, self.index+1)
         self.update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
@@ -635,9 +759,7 @@ class AllDriversView(discord.ui.View):
 @bot.tree.command(name="drivermarket", description="Zeigt den aktuellen Fahrermarkt nach Teams an.")
 @app_commands.guild_only()
 async def drivermarket(interaction: discord.Interaction) -> None:
-    data = load_data()
-    drivers = get_guild_drivers(data, interaction.guild_id)
-    season = get_guild_season(data, interaction.guild_id)
+    drivers, season = await status_snapshot(interaction.guild)
 
     if not drivers:
         await interaction.response.send_message(
@@ -664,9 +786,7 @@ async def drivermarket(interaction: discord.Interaction) -> None:
 @bot.tree.command(name="alldrivers", description="Zeigt alle Fahrer kompakt in einer Liste an.")
 @app_commands.guild_only()
 async def alldrivers(interaction: discord.Interaction) -> None:
-    data = load_data()
-    drivers = get_guild_drivers(data, interaction.guild_id)
-    season = get_guild_season(data, interaction.guild_id)
+    drivers, season = await status_snapshot(interaction.guild)
 
     if not drivers:
         await interaction.response.send_message(
@@ -679,6 +799,7 @@ async def alldrivers(interaction: discord.Interaction) -> None:
         key=lambda d: (
             1 if d["team"].strip().lower() in {"frei", "free", "free agent", "free agents"} else 0,
             d["team"].lower(),
+            STATUS_ORDER.index(d["driver_status"]) if d.get("driver_status") in STATUS_ORDER else len(STATUS_ORDER),
             d["name"].lower(),
         ),
     )
@@ -1206,7 +1327,10 @@ async def driverinfo(interaction: discord.Interaction, fahrer: discord.Member | 
         )
         return
 
-    member = fahrer
+    member = fahrer or interaction.guild.get_member(user_id)
+    if member is not None:
+        await sync_member_status(member)
+    current_status = member_status(member) if member is not None else None
     mention = member.mention if member else f"<@{user_id}>"
     name = member.display_name if member else driver.get("name", str(user_id))
 
@@ -1226,6 +1350,8 @@ async def driverinfo(interaction: discord.Interaction, fahrer: discord.Member | 
         value=driver.get("market_value", "-"),
         inline=True,
     )
+
+    embed.add_field(name="Fahrerstatus", value=status_label(current_status), inline=True)
 
     # Gewünschte Reihenfolge
     embed.add_field(name="📄 Vertrag", value=driver.get("contract", "-"), inline=False)
@@ -1445,7 +1571,10 @@ async def adddriver(
             "team_termination_clause": team_termination_clause,
         }
 
+        status = member_status(member)
         if existing is None:
+            if status is not None:
+                new_values["driver_status"] = status
             drivers.append(new_values)
             title = "➕ Fahrer hinzugefügt"
             audit_action = "driver_added"
@@ -1455,6 +1584,7 @@ async def adddriver(
             )
         else:
             existing.update(new_values)
+            set_driver_status(data, interaction.guild_id, existing, status)
             title = "♻️ Fahrer aktualisiert"
             audit_action = "driver_edited"
             audit_details = f"{member.display_name} wurde über /adddriver aktualisiert."
@@ -1476,6 +1606,7 @@ async def adddriver(
     )
     embed.add_field(name="Team", value=display_team(team), inline=True)
     embed.add_field(name="Marktwert", value=market_value, inline=True)
+    embed.add_field(name="Fahrerstatus", value=status_label(status), inline=True)
     embed.add_field(name="📄 Vertrag", value=contract, inline=False)
     embed.add_field(name="💶 Gehalt", value=salary, inline=False)
     embed.add_field(name="🎁 Boni", value=bonuses, inline=False)
@@ -1710,6 +1841,8 @@ async def transferdriver(
         old_team = driver.get("team", "Frei")
         driver["name"] = member.display_name
         driver["team"] = target_team
+        status = member_status(member)
+        set_driver_status(data, interaction.guild_id, driver, status)
 
         for field_key, new_value in formatted_updates.items():
             db_key = EDIT_FIELDS[field_key][1]
@@ -1772,6 +1905,8 @@ async def transferdriver(
         ),
         color=SUCCESS_COLOR,
     )
+
+    embed.add_field(name="Fahrerstatus", value=status_label(status), inline=False)
 
     if changed_lines:
         embed.add_field(
@@ -1865,7 +2000,8 @@ async def auditlog(interaction: discord.Interaction, anzahl: app_commands.Range[
         season = entry.get("season", "?")
         actor = entry.get("actor_id")
         details = str(entry.get("details", ""))
-        lines.append(f"<t:{ts}:g> • **S{season}** • <@{actor}>\n{details}")
+        actor_label = "Automatische Rollenerkennung" if actor == 0 else f"<@{actor}>"
+        lines.append(f"<t:{ts}:g> • **S{season}** • {actor_label}\n{details}")
     embed = discord.Embed(
         title="🧾 Audit Log",
         description=bounded_lines(lines),
@@ -1999,7 +2135,7 @@ async def transfers(interaction: discord.Interaction):
     await interaction.response.send_message(embed=discord.Embed(title="🔄 LETZTE TRANSFERS", description=bounded_lines(lines), color=WTV_COLOR))
 
 
-@bot.tree.command(name="driverhistory", description="Zeigt Transfers und dokumentierte Marktwert- und Vertragsänderungen eines Fahrers.")
+@bot.tree.command(name="driverhistory", description="Zeigt Transfers, Rollenstatus-, Marktwert- und Vertragsänderungen eines Fahrers.")
 @app_commands.describe(fahrer="Discord-Mitglied auswählen", fahrer_id="Alternativ: Discord-Benutzer-ID")
 @app_commands.guild_only()
 async def driverhistory(interaction: discord.Interaction, fahrer: discord.Member | None = None, fahrer_id: str | None = None):
@@ -2013,7 +2149,7 @@ async def driverhistory(interaction: discord.Interaction, fahrer: discord.Member
         return
     events = [(int(e.get("timestamp", 0)), transfer_line(e)) for e in get_guild_transfers(data, interaction.guild_id) if transfer_fields(e)[0] == uid]
     for e in get_guild_audit(data, interaction.guild_id):
-        if parse_user_id(e.get("driver_id")) == uid and e.get("action") in {"driver_added", "market_value_changed", "contract_changed"}:
+        if parse_user_id(e.get("driver_id")) == uid and e.get("action") in {"driver_added", "market_value_changed", "contract_changed", "driver_status_changed"}:
             ts = int(e.get("timestamp", 0))
             events.append((ts, f"<t:{ts}:d> • {e.get('details', '')}"))
     # V3.4 kann bereits eigene Historieneinträge haben; ältere V2.3-Audits
@@ -2087,26 +2223,93 @@ async def botstatus(interaction: discord.Interaction):
     embed.add_field(name="Rollen verwalten", value="✅" if me and me.guild_permissions.manage_roles else "❌", inline=True)
     embed.add_field(name="Transferleitung", value=f"<@&{TRANSFER_ADMIN_ROLE_ID}>" if TRANSFER_ADMIN_ROLE_ID else "Nur Administratoren", inline=False)
     embed.add_field(name="Teamrollen", value="\n".join(roles)[:1020], inline=False)
+    _, status_diagnostics = resolve_status_roles(guild)
+    embed.add_field(name="Automatische Fahrerstatus-Rollen", value="\n".join(status_diagnostics)[:1024], inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="newseason", description="Startet eine neue Saison und verkürzt Verträge um eine Saison.")
-@app_commands.describe(bestaetigen="Ja = Saisonwechsel durchführen; Nein = abbrechen")
+class NewSeasonView(discord.ui.View):
+    def __init__(self, author_id, guild_id, season, revision=0):
+        super().__init__(timeout=60)
+        self.author_id = author_id
+        self.guild_id = guild_id
+        self.season = season
+        self.revision = revision
+        self.finished = False
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.guild_id != self.guild_id or interaction.user.id != self.author_id or not getattr(getattr(interaction.user, "guild_permissions", None), "administrator", False):
+            await interaction.response.send_message("❌ Nur der ausführende Administrator darf bestätigen.", ephemeral=True)
+            return False
+        if self.finished:
+            await interaction.response.send_message("ℹ️ Diese Abfrage ist nicht mehr aktiv.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Ja, Saison starten", emoji="✅", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction, button):
+        if self.finished:
+            await interaction.response.send_message("ℹ️ Bereits verarbeitet.", ephemeral=True)
+            return
+        self.finished = True
+        self.stop()
+        # Erst Discord bestätigen, dann kurz unter Daten-Lock speichern.
+        await interaction.response.defer()
+        try:
+            async with data_lock:
+                data = load_data()
+                if get_guild_season(data, self.guild_id) != self.season or int(data.get("season_revisions_v36", {}).get(str(self.guild_id), 0)) != self.revision:
+                    embed = discord.Embed(title="⚠️ Abfrage veraltet", description="Die Saison wurde inzwischen geändert. Bitte /newseason erneut öffnen.", color=WARNING_COLOR)
+                else:
+                    result = apply_new_season(data, self.guild_id, self.author_id)
+                    if result is None:
+                        embed = discord.Embed(title="❌ Saisonlimit erreicht", color=DANGER_COLOR)
+                    else:
+                        save_data(data)
+                        old, new, n = result
+                        embed = discord.Embed(title="🏁 Neue Saison gestartet", description=f"**Saison {old} → Saison {new}**\n\n{n} Vertragslaufzeiten aktualisiert. Rückgängig mit `/undoseason` möglich.", color=SUCCESS_COLOR)
+        except Exception as exc:
+            print(f"Saisonwechsel fehlgeschlagen: {exc!r}", flush=True)
+            traceback.print_exc()
+            embed = discord.Embed(title="❌ Fehler beim Saisonwechsel", description="Bitte /datastatus und Railway-Logs prüfen, bevor du den Command erneut verwendest.", color=DANGER_COLOR)
+        await interaction.edit_original_response(embed=embed, view=None)
+
+    @discord.ui.button(label="Nein, abbrechen", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction, button):
+        if self.finished:
+            await interaction.response.send_message("ℹ️ Bereits verarbeitet.", ephemeral=True)
+            return
+        self.finished = True
+        self.stop()
+        await interaction.response.edit_message(embed=discord.Embed(title="Saisonwechsel abgebrochen", description="Keine Daten geändert.", color=WARNING_COLOR), view=None)
+
+    async def on_timeout(self):
+        if self.finished:
+            return
+        self.finished = True
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=discord.Embed(title="⏳ Bestätigung abgelaufen", description="Keine Daten geändert. Bitte /newseason erneut öffnen.", color=WARNING_COLOR), view=None)
+            except discord.HTTPException:
+                pass
+
+
+@bot.tree.command(name="newseason", description="Startet eine neue Saison nach einer Ja-/Nein-Sicherheitsabfrage.")
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.guild_only()
-async def newseason(interaction: discord.Interaction, bestaetigen: bool):
-    if not bestaetigen:
-        await interaction.response.send_message("ℹ️ Abgebrochen. Keine Daten geändert.", ephemeral=True)
+async def newseason(interaction: discord.Interaction):
+    data = load_data()
+    season = get_guild_season(data, interaction.guild_id)
+    revision = int(data.get("season_revisions_v36", {}).get(str(interaction.guild_id), 0))
+    if season >= 999:
+        await interaction.response.send_message("❌ Saisonlimit erreicht.", ephemeral=True)
         return
-    async with data_lock:
-        data = load_data()
-        result = apply_new_season(data, interaction.guild_id, interaction.user.id)
-        if result is None:
-            await interaction.response.send_message("❌ Saisonlimit erreicht.", ephemeral=True)
-            return
-        save_data(data)
-    old, new, n = result
-    await interaction.response.send_message(f"✅ Saison {old} → {new}. {n} Vertragslaufzeiten aktualisiert. Undo mit /undoseason möglich.", ephemeral=True)
+    embed = discord.Embed(title="🏁 Neue Saison starten?", description=f"**Saison {season} → Saison {season+1}**\n\nAlle laufenden Verträge werden um eine Saison verkürzt.\nErst nach deiner Bestätigung werden Daten verändert.", color=WARNING_COLOR)
+    embed.set_footer(text="Bestätigung für 60 Sekunden gültig")
+    view = NewSeasonView(interaction.user.id, interaction.guild_id, season, revision)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    view.message = await interaction.original_response()
 
 
 @bot.tree.command(name="undoseason", description="Macht den letzten Saisonwechsel sicher rückgängig.")
@@ -2164,11 +2367,35 @@ async def on_app_command_error(
 
 
 @bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if {r.id for r in before.roles} == {r.id for r in after.roles}:
+        return
+    if GUILD_ID and str(after.guild.id) != str(GUILD_ID):
+        return
+    await sync_member_status(after)
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    if not GUILD_ID or str(member.guild.id) == str(GUILD_ID):
+        await sync_member_status(member)
+
+
+@bot.event
 async def on_ready() -> None:
     storage = "persistent" if storage_is_persistent() else "lokal / NICHT persistent"
     print(f"WTV Driver Market {BOT_VERSION} online als {bot.user}.")
     print(f"Speicher: {DATA_FILE} ({storage})")
     print(f"Guild: {GUILD_ID}; Members Intent: {bot.intents.members}; Guilds aktiv: {len(bot.guilds)}", flush=True)
+    for guild in bot.guilds:
+        if GUILD_ID and str(guild.id) != str(GUILD_ID):
+            continue
+        try:
+            _, diagnostics = resolve_status_roles(guild)
+            print("Fahrerstatus: " + " | ".join(diagnostics), flush=True)
+            await status_snapshot(guild)
+        except Exception:
+            traceback.print_exc()
 
 
 if __name__ == "__main__":
